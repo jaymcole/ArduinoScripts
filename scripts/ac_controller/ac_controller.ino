@@ -1,0 +1,469 @@
+/*
+ * ESP32-S3 AC Controller — "dumb" IR transmitter for a Mitsubishi minisplit.
+ * Targets: Seeed Studio XIAO ESP32-S3 (IR LED on GPIO 7) and Mitsubishi
+ *          SG15H / MSZ-FH09NA.
+ *
+ * Role: accept a full AC config object from the desktop bridge and transmit
+ *       it over IR. All intelligence (scheduling, scenes, history, UI) lives
+ *       in the bridge; this unit only transmits what it is told and reports
+ *       what it last transmitted.
+ *
+ * Design decisions baked in here (see chat for rationale):
+ *   - Discovery: advertises an mDNS service (_acctrl._tcp) with TXT metadata
+ *     AND self-registers with the bridge on boot + heartbeat. No hostname
+ *     rename dance, so there is intentionally NO updateDomain endpoint.
+ *   - Auth: bearer token (SECRET_AC_TOKEN) required on every mutating call.
+ *   - Config: versioned JSON schema; unknown/invalid fields are REJECTED with
+ *     a 400 so misconfigurations are loud rather than silent.
+ *   - Reboot: INERT on boot. The last config is persisted to flash for
+ *     read-back/reconciliation but is NOT auto-transmitted (a power blip must
+ *     not turn the AC on at 3am). Use POST /resend to replay it explicitly.
+ *
+ * IR is fire-and-forget: the AC never acknowledges. The bridge treats every
+ * push as best-effort and reconciles against GET /config + configId.
+ *
+ * Library note: uses ArduinoJson v7 (JsonDocument). Install via Library Mgr.
+ */
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ESPmDNS.h>
+#include <HTTPClient.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+#include <IRremoteESP8266.h>
+#include <ir_Mitsubishi.h>
+#include "../secrets/secrets.h"
+
+// --- Firmware identity ---
+#define FIRMWARE_VERSION "1.0.0"
+#define CONFIG_SCHEMA_VERSION 1
+
+// --- WiFi / identity (from secrets.h) ---
+const char* ssid       = SECRET_SSID;
+const char* password   = SECRET_PASSWORD;
+const char* kToken      = SECRET_AC_TOKEN;
+const char* kDeviceId   = SECRET_DEVICE_ID;
+const char* kLocation   = SECRET_DEVICE_LOCATION;
+const char* kBridgeUrl  = SECRET_BRIDGE_URL;
+
+// --- IR SENDER CONFIGURATION ---
+// GPIO 7 on Seeed XIAO ESP32-S3 is labeled physically as "D8".
+const uint16_t kIrLedPin = 7;
+
+// Onboard user LED for POST /identify (XIAO ESP32-S3 user LED is GPIO 21,
+// active LOW). Falls back to LED_BUILTIN if the board defines one.
+#ifdef LED_BUILTIN
+const uint8_t kStatusLedPin = LED_BUILTIN;
+#else
+const uint8_t kStatusLedPin = 21;
+#endif
+const bool kStatusLedActiveLow = true;
+
+IRMitsubishiAC ac(kIrLedPin);
+WebServer server(80);
+Preferences prefs;
+
+// --- Persisted / runtime state ---
+String   lastConfigJson = "";   // canonical JSON of the last applied config
+uint32_t configId       = 0;    // increments on every successful /config push
+bool     hasAppliedConfig = false; // false until a config is transmitted this boot
+
+// --- Heartbeat bookkeeping ---
+const unsigned long kHeartbeatIntervalMs = 5UL * 60UL * 1000UL; // 5 min
+unsigned long lastHeartbeatMs = 0;
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+bool isAuthorized() {
+  if (!server.hasHeader("Authorization")) return false;
+  String h = server.header("Authorization");
+  String expected = String("Bearer ") + kToken;
+  return h == expected;
+}
+
+bool requireAuth() {
+  if (isAuthorized()) return true;
+  server.send(401, "application/json",
+              "{\"ok\":false,\"error\":\"unauthorized\"}");
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Config field parsing (string -> library constant). Returns true on success.
+// ---------------------------------------------------------------------------
+bool parsePower(const String& v, bool& out) {
+  if (v == "on")  { out = true;  return true; }
+  if (v == "off") { out = false; return true; }
+  return false;
+}
+
+bool parseMode(const String& v, uint8_t& out) {
+  if (v == "auto") { out = kMitsubishiAcAuto; return true; }
+  if (v == "cool") { out = kMitsubishiAcCool; return true; }
+  if (v == "heat") { out = kMitsubishiAcHeat; return true; }
+  if (v == "dry")  { out = kMitsubishiAcDry;  return true; }
+  return false;
+}
+
+// Fan: "auto" or speeds "1".."4". (Library clamps; we validate up front.)
+bool parseFan(const String& v, uint8_t& out) {
+  if (v == "auto") { out = kMitsubishiAcFanAuto; return true; }
+  if (v.length() == 1 && v[0] >= '1' && v[0] <= '4') {
+    out = (uint8_t)(v[0] - '0');
+    return true;
+  }
+  return false;
+}
+
+// Vertical vane: "auto", "1".."5", or "swing".
+bool parseVaneVert(const String& v, uint8_t& out) {
+  if (v == "auto")  { out = kMitsubishiAcVaneAuto; return true; }
+  if (v == "swing") { out = 7; /* auto-move */ return true; }
+  if (v.length() == 1 && v[0] >= '1' && v[0] <= '5') {
+    out = (uint8_t)(v[0] - '0');
+    return true;
+  }
+  return false;
+}
+
+// Horizontal wide vane: left|mleft|middle|mright|right|wide|auto.
+bool parseVaneHoriz(const String& v, uint8_t& out) {
+  if (v == "left")   { out = 1; return true; }
+  if (v == "mleft")  { out = 2; return true; }
+  if (v == "middle") { out = 3; return true; }
+  if (v == "mright") { out = 4; return true; }
+  if (v == "right")  { out = 5; return true; }
+  if (v == "wide")   { out = 6; return true; }
+  if (v == "auto")   { out = 8; return true; }
+  return false;
+}
+
+// Whitelist of accepted top-level keys; anything else -> reject.
+bool isKnownKey(const String& k) {
+  return k == "schema" || k == "power" || k == "mode" || k == "temp" ||
+         k == "fan"    || k == "vaneVert" || k == "vaneHoriz";
+}
+
+// ---------------------------------------------------------------------------
+// Apply a parsed config to the IR AC object and transmit. On success, stores
+// the canonical JSON + bumps configId. On failure, fills err and changes
+// nothing. `transmit` lets /resend reuse this without re-validating a body.
+// ---------------------------------------------------------------------------
+bool applyConfigDoc(JsonDocument& doc, String& err) {
+  // Reject unknown keys so a typo (e.g. "temperature") fails loudly.
+  for (JsonPair kv : doc.as<JsonObject>()) {
+    if (!isKnownKey(kv.key().c_str())) {
+      err = String("unknown field: ") + kv.key().c_str();
+      return false;
+    }
+  }
+
+  if (!doc["schema"].is<int>() || doc["schema"].as<int>() != CONFIG_SCHEMA_VERSION) {
+    err = "missing or unsupported schema version";
+    return false;
+  }
+  if (!doc["power"].is<const char*>()) {
+    err = "missing 'power' (on|off)";
+    return false;
+  }
+
+  bool power;
+  if (!parsePower(doc["power"].as<String>(), power)) {
+    err = "invalid 'power' (on|off)";
+    return false;
+  }
+
+  // Defaults for optional fields when powered on.
+  uint8_t mode = kMitsubishiAcCool;
+  float   temp = 21.0;
+  uint8_t fan  = kMitsubishiAcFanAuto;
+  uint8_t vaneV = kMitsubishiAcVaneAuto;
+  uint8_t vaneH = 8; // auto
+
+  if (power) {
+    // When on, mode + temp are required; vanes/fan optional.
+    if (!doc["mode"].is<const char*>() || !parseMode(doc["mode"].as<String>(), mode)) {
+      err = "invalid or missing 'mode' (auto|cool|heat|dry)";
+      return false;
+    }
+    if (!doc["temp"].is<float>() && !doc["temp"].is<int>()) {
+      err = "missing 'temp' (16-31)";
+      return false;
+    }
+    temp = doc["temp"].as<float>();
+    if (temp < 16.0 || temp > 31.0) {
+      err = "'temp' out of range (16-31)";
+      return false;
+    }
+    if (doc["fan"].is<const char*>() && !parseFan(doc["fan"].as<String>(), fan)) {
+      err = "invalid 'fan' (auto|1-4)";
+      return false;
+    }
+    if (doc["vaneVert"].is<const char*>() &&
+        !parseVaneVert(doc["vaneVert"].as<String>(), vaneV)) {
+      err = "invalid 'vaneVert' (auto|1-5|swing)";
+      return false;
+    }
+    if (doc["vaneHoriz"].is<const char*>() &&
+        !parseVaneHoriz(doc["vaneHoriz"].as<String>(), vaneH)) {
+      err = "invalid 'vaneHoriz' (left|mleft|middle|mright|right|wide|auto)";
+      return false;
+    }
+  }
+
+  // --- Everything validated: build the IR state and transmit. ---
+  if (power) {
+    ac.on();
+    ac.setMode(mode);
+    ac.setTemp(temp);
+    ac.setFan(fan);
+    ac.setVane(vaneV);
+    ac.setWideVane(vaneH);
+  } else {
+    ac.off();
+  }
+  ac.send();
+
+  // Persist a canonical copy for read-back / reconciliation.
+  String canonical;
+  serializeJson(doc, canonical);
+  lastConfigJson = canonical;
+  hasAppliedConfig = true;
+  configId++;
+
+  prefs.putString("lastConfig", lastConfigJson);
+  prefs.putUInt("configId", configId);
+
+  Serial.printf("Applied config #%u: %s\n", configId, lastConfigJson.c_str());
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// HTTP handlers
+// ---------------------------------------------------------------------------
+void handleConfigPost() {
+  if (!requireAuth()) return;
+  if (!server.hasArg("plain")) {
+    server.send(400, "application/json",
+                "{\"ok\":false,\"error\":\"empty body\"}");
+    return;
+  }
+
+  JsonDocument doc;
+  DeserializationError e = deserializeJson(doc, server.arg("plain"));
+  if (e) {
+    server.send(400, "application/json",
+                String("{\"ok\":false,\"error\":\"invalid json: ") + e.c_str() + "\"}");
+    return;
+  }
+
+  String err;
+  if (!applyConfigDoc(doc, err)) {
+    server.send(400, "application/json",
+                String("{\"ok\":false,\"error\":\"") + err + "\"}");
+    return;
+  }
+
+  server.send(200, "application/json",
+              String("{\"ok\":true,\"configId\":") + configId + "}");
+}
+
+void handleConfigGet() {
+  if (!requireAuth()) return;
+  String body = "{\"ok\":true,\"configId\":" + String(configId) +
+                ",\"applied\":" + (hasAppliedConfig ? "true" : "false") +
+                ",\"config\":" + (lastConfigJson.length() ? lastConfigJson : "null") + "}";
+  server.send(200, "application/json", body);
+}
+
+// Health is intentionally UNauthed (no secrets in it) so the bridge and mDNS
+// browsing can cheaply probe liveness.
+void handleHealth() {
+  JsonDocument doc;
+  doc["ok"]        = true;
+  doc["id"]        = kDeviceId;
+  doc["location"]  = kLocation;
+  doc["firmware"]  = FIRMWARE_VERSION;
+  doc["schema"]    = CONFIG_SCHEMA_VERSION;
+  doc["ip"]        = WiFi.localIP().toString();
+  doc["rssi"]      = WiFi.RSSI();
+  doc["uptimeSec"] = (uint32_t)(millis() / 1000);
+  doc["configId"]  = configId;
+  doc["applied"]   = hasAppliedConfig;
+
+  String body;
+  serializeJson(doc, body);
+  server.send(200, "application/json", body);
+}
+
+void handleIdentify() {
+  if (!requireAuth()) return;
+  Serial.println("Identify: blinking status LED.");
+  for (int i = 0; i < 10; i++) {
+    digitalWrite(kStatusLedPin, kStatusLedActiveLow ? LOW : HIGH);
+    delay(150);
+    digitalWrite(kStatusLedPin, kStatusLedActiveLow ? HIGH : LOW);
+    delay(150);
+  }
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handleResend() {
+  if (!requireAuth()) return;
+  if (!hasAppliedConfig || lastConfigJson.length() == 0) {
+    server.send(409, "application/json",
+                "{\"ok\":false,\"error\":\"no config to resend\"}");
+    return;
+  }
+  JsonDocument doc;
+  DeserializationError e = deserializeJson(doc, lastConfigJson);
+  if (e) {
+    server.send(500, "application/json",
+                "{\"ok\":false,\"error\":\"stored config corrupt\"}");
+    return;
+  }
+  // Re-transmit the same config. applyConfigDoc bumps configId; that's fine —
+  // it records a fresh transmission event the bridge can observe.
+  String err;
+  if (!applyConfigDoc(doc, err)) {
+    server.send(500, "application/json",
+                String("{\"ok\":false,\"error\":\"") + err + "\"}");
+    return;
+  }
+  server.send(200, "application/json",
+              String("{\"ok\":true,\"configId\":") + configId + "}");
+}
+
+// Minimal, unauthed status page for eyeballing a unit in a browser.
+void handleRoot() {
+  String html = "<!DOCTYPE html><html><head>";
+  html += "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">";
+  html += "<style>body{font-family:sans-serif;padding:20px;background:#f4f4f9;}"
+          "code{background:#eee;padding:2px 6px;border-radius:4px;}</style>";
+  html += "</head><body>";
+  html += "<h1>AC Controller</h1>";
+  html += "<p><b>ID:</b> " + String(kDeviceId) + "</p>";
+  html += "<p><b>Location:</b> " + String(kLocation) + "</p>";
+  html += "<p><b>Firmware:</b> " FIRMWARE_VERSION "</p>";
+  html += "<p><b>Config #:</b> " + String(configId) +
+          " (" + (hasAppliedConfig ? "applied this boot" : "inert since boot") + ")</p>";
+  html += "<p>This unit is controlled by the desktop bridge over an "
+          "authenticated JSON API. See <code>GET /health</code>.</p>";
+  html += "</body></html>";
+  server.send(200, "text/html", html);
+}
+
+// ---------------------------------------------------------------------------
+// Self-registration with the desktop bridge (best-effort, non-blocking-ish).
+// ---------------------------------------------------------------------------
+void registerWithBridge() {
+  if (strlen(kBridgeUrl) == 0) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  JsonDocument doc;
+  doc["id"]       = kDeviceId;
+  doc["location"] = kLocation;
+  doc["ip"]       = WiFi.localIP().toString();
+  doc["firmware"] = FIRMWARE_VERSION;
+  doc["schema"]   = CONFIG_SCHEMA_VERSION;
+  doc["configId"] = configId;
+
+  String payload;
+  serializeJson(doc, payload);
+
+  HTTPClient http;
+  String url = String(kBridgeUrl) + "/register";
+  http.begin(url);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", String("Bearer ") + kToken);
+  int code = http.POST(payload);
+  if (code > 0) {
+    Serial.printf("Registered with bridge (%d).\n", code);
+  } else {
+    Serial.printf("Bridge registration failed: %s\n",
+                  http.errorToString(code).c_str());
+  }
+  http.end();
+}
+
+// ---------------------------------------------------------------------------
+// Setup / loop
+// ---------------------------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+  // Wait briefly for a USB serial host, but DON'T block forever. On the
+  // ESP32-S3's native USB, Serial stays false when powered from a wall adapter
+  // (no USB host), which would otherwise hang setup() here.
+  for (uint8_t i = 0; i < 20 && !Serial; i++) {
+    delay(50); // up to ~1s, then continue with or without a host
+  }
+
+  pinMode(kStatusLedPin, OUTPUT);
+  digitalWrite(kStatusLedPin, kStatusLedActiveLow ? HIGH : LOW); // off
+
+  ac.begin();
+
+  // Load persisted state (for read-back only — we do NOT auto-transmit).
+  prefs.begin("acctrl", false);
+  lastConfigJson = prefs.getString("lastConfig", "");
+  configId       = prefs.getUInt("configId", 0);
+  // hasAppliedConfig stays false: nothing has been transmitted THIS boot.
+
+  // Connect to WiFi.
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected.");
+  Serial.print("IP Address: ");
+  Serial.println(WiFi.localIP());
+
+  // mDNS: hostname http://<deviceId>.local/ AND a browsable service so the
+  // bridge can discover every unit with a single _acctrl._tcp query.
+  if (MDNS.begin(kDeviceId)) {
+    MDNS.addService("acctrl", "tcp", 80);
+    MDNS.addServiceTxt("acctrl", "tcp", "id", kDeviceId);
+    MDNS.addServiceTxt("acctrl", "tcp", "loc", kLocation);
+    MDNS.addServiceTxt("acctrl", "tcp", "fw", FIRMWARE_VERSION);
+    Serial.printf("mDNS started: http://%s.local/  (service _acctrl._tcp)\n", kDeviceId);
+  } else {
+    Serial.println("Error setting up mDNS responder!");
+  }
+
+  // Routes.
+  server.on("/",         HTTP_GET,  handleRoot);
+  server.on("/health",   HTTP_GET,  handleHealth);
+  server.on("/config",   HTTP_POST, handleConfigPost);
+  server.on("/config",   HTTP_GET,  handleConfigGet);
+  server.on("/identify", HTTP_POST, handleIdentify);
+  server.on("/resend",   HTTP_POST, handleResend);
+
+  // Collect the Authorization header so isAuthorized() can read it.
+  const char* headerKeys[] = {"Authorization"};
+  server.collectHeaders(headerKeys, 1);
+
+  server.begin();
+  Serial.println("HTTP server started.");
+
+  registerWithBridge();
+  lastHeartbeatMs = millis();
+}
+
+void loop() {
+  server.handleClient();
+
+  // Periodic heartbeat / re-registration (survives DHCP IP changes and lets
+  // the bridge detect reboots).
+  if (millis() - lastHeartbeatMs >= kHeartbeatIntervalMs) {
+    lastHeartbeatMs = millis();
+    registerWithBridge();
+  }
+
+  delay(2); // yield to keep the ESP32 WiFi stack happy
+}
