@@ -529,6 +529,12 @@ void setup() {
 
   // Connect to WiFi.
   WiFi.mode(WIFI_STA);
+  // Disable WiFi modem power-save. By default the ESP32 parks its radio between
+  // AP beacons, which adds intermittent multi-second latency spikes to inbound
+  // HTTP — the bridge's reconcile polls would occasionally stall for seconds.
+  // This unit is mains-powered, so keep the radio always-on for snappy, reliable
+  // responses.
+  WiFi.setSleep(false);
   WiFi.begin(ssid, password);
   Serial.print("Connecting to WiFi");
   while (WiFi.status() != WL_CONNECTED) {
