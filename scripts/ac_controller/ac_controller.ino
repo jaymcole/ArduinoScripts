@@ -14,9 +14,10 @@
  *       within a round-trip; the periodic GET /config reconcile is the backstop.
  *
  * Design decisions baked in here (see chat for rationale):
- *   - Discovery: advertises an mDNS service (_acctrl._tcp) with TXT metadata
- *     AND self-registers with the bridge on boot + heartbeat. No hostname
- *     rename dance, so there is intentionally NO updateDomain endpoint.
+ *   - Discovery: advertises an mDNS service (_acctrl._tcp) with TXT metadata so
+ *     the bridge finds this unit. The reverse (where this unit pushes) needs no
+ *     hardcoded bridge address: it is LEARNED from the source IP + X-Bridge-Port
+ *     header of the authenticated requests the bridge already makes here.
  *   - Auth: bearer token (SECRET_AC_TOKEN) required on every mutating call.
  *   - Config: versioned JSON schema; unknown/invalid fields are REJECTED with
  *     a 400 so misconfigurations are loud rather than silent.
@@ -53,11 +54,19 @@ const char* password   = SECRET_PASSWORD;
 const char* kToken      = SECRET_AC_TOKEN;
 const char* kDeviceId   = "ac-basement";
 const char* kLocation   = "basement";
-// Use the bridge host's LAN IP, NOT "bridge.local": the ESP32 HTTPClient resolves
-// hostnames via ordinary DNS (the router), which does not answer mDNS ".local"
-// names, so "bridge.local" fails with a generic "connection refused". Give the
-// bridge machine a DHCP reservation so this IP stays put.
-const char* kBridgeUrl  = "http://192.168.50.32:3000";
+
+// The bridge's base URL is NOT hardcoded. It is learned at runtime from the
+// authenticated requests the bridge already makes to this unit: the source IP of
+// any token-authenticated request is a reachable address for the bridge, and the
+// bridge stamps its listening port in an "X-Bridge-Port" header. This survives
+// bridge IP changes with no reflash, and — because only requests bearing the
+// correct token update it — a device can't be tricked into pushing elsewhere.
+// Empty until the first authenticated poll arrives (typically within one
+// reconcile interval of boot); pushes are simply skipped until then, and the
+// bridge's own GET /config poll is the backstop for anything observed meanwhile.
+String   bridgeBaseUrl = "";
+// Fallback port if a poll somehow omits the X-Bridge-Port header.
+const uint16_t kDefaultBridgePort = 3000;
 
 // --- IR SENDER CONFIGURATION ---
 // GPIO 7 on Seeed XIAO ESP32-S3 is labeled physically as "D8".
@@ -113,8 +122,30 @@ bool isAuthorized() {
   return h == expected;
 }
 
+// Learn where the bridge lives from an incoming request: its source IP is a
+// reachable address for it, and it stamps its listening port in X-Bridge-Port.
+// Called only for AUTHENTICATED requests, so only the token holder can set the
+// push target (an unauthed /health probe can't redirect our pushes).
+void learnBridgeAddress() {
+  IPAddress rip = server.client().remoteIP();
+  if ((uint32_t)rip == 0) return; // client already gone / unknown
+  uint16_t port = kDefaultBridgePort;
+  if (server.hasHeader("X-Bridge-Port")) {
+    long p = server.header("X-Bridge-Port").toInt();
+    if (p > 0 && p <= 65535) port = (uint16_t)p;
+  }
+  String candidate = String("http://") + rip.toString() + ":" + port;
+  if (candidate != bridgeBaseUrl) {
+    bridgeBaseUrl = candidate;
+    Serial.printf("Learned bridge address: %s\n", bridgeBaseUrl.c_str());
+  }
+}
+
 bool requireAuth() {
-  if (isAuthorized()) return true;
+  if (isAuthorized()) {
+    learnBridgeAddress();
+    return true;
+  }
   server.send(401, "application/json",
               "{\"ok\":false,\"error\":\"unauthorized\"}");
   return false;
@@ -391,48 +422,42 @@ void handleRoot() {
 }
 
 // ---------------------------------------------------------------------------
-// Connectivity diagnostic. HTTPClient collapses every failure into "connection
-// refused", so this probes the layers separately and prints exactly what the
-// firmware is targeting — confirming the flashed kBridgeUrl, DNS resolution, and
-// raw TCP reachability, with timings that distinguish a refusal (fast RST) from
-// a dropped packet (slow timeout).
+// Connectivity diagnostic. Prints this unit's network context and, if the bridge
+// address has been learned yet, a raw TCP-connect test to it — timings tell a
+// refusal (fast RST) apart from a dropped packet (slow timeout). At boot the
+// address is usually not learned yet; that's expected (it arrives with the first
+// authenticated poll), and register/push each log their own target + result.
 // ---------------------------------------------------------------------------
 void probeBridge() {
-  Serial.printf("[probe] kBridgeUrl = \"%s\"\n", kBridgeUrl);
   Serial.print  ("[probe] localIP="); Serial.print(WiFi.localIP());
   Serial.print  (" gateway=");        Serial.print(WiFi.gatewayIP());
   Serial.print  (" dns=");            Serial.println(WiFi.dnsIP());
 
-  // Parse host + port out of "http://<host>:<port>[/...]".
-  String hostport = String(kBridgeUrl);
+  if (bridgeBaseUrl.length() == 0) {
+    Serial.println("[probe] bridge address: not learned yet (awaiting first authenticated poll)");
+    return;
+  }
+  Serial.printf("[probe] bridge address = \"%s\"\n", bridgeBaseUrl.c_str());
+
+  // Parse host + port out of "http://<host>:<port>".
+  String hostport = bridgeBaseUrl;
   int scheme = hostport.indexOf("://");
   if (scheme >= 0) hostport = hostport.substring(scheme + 3);
-  int slash = hostport.indexOf('/');
-  if (slash >= 0) hostport = hostport.substring(0, slash);
   String host = hostport;
-  uint16_t port = 80;
+  uint16_t port = kDefaultBridgePort;
   int colon = hostport.indexOf(':');
   if (colon >= 0) {
     host = hostport.substring(0, colon);
     port = (uint16_t)hostport.substring(colon + 1).toInt();
   }
-  Serial.printf("[probe] parsed host='%s' port=%u\n", host.c_str(), port);
 
-  // Resolve (an IP literal returns immediately; a name goes to lwip DNS, which
-  // does NOT answer mDNS ".local").
   IPAddress ip;
-  unsigned long t0 = millis();
   if (!WiFi.hostByName(host.c_str(), ip)) {
-    Serial.printf("[probe] DNS FAILED for '%s' after %lums\n", host.c_str(), millis() - t0);
+    Serial.printf("[probe] could not parse/resolve host '%s'\n", host.c_str());
     return;
   }
-  Serial.printf("[probe] resolved '%s' -> %s in %lums\n",
-                host.c_str(), ip.toString().c_str(), millis() - t0);
-
-  // Raw TCP connect, independent of HTTP. Fast fail => refused (RST / closed
-  // port); slow fail (seconds) => SYN dropped in transit (firewall/isolation).
   WiFiClient client;
-  t0 = millis();
+  unsigned long t0 = millis();
   if (client.connect(ip, port)) {
     Serial.printf("[probe] TCP connect OK to %s:%u in %lums\n",
                   ip.toString().c_str(), port, millis() - t0);
@@ -447,7 +472,7 @@ void probeBridge() {
 // Self-registration with the desktop bridge (best-effort, non-blocking-ish).
 // ---------------------------------------------------------------------------
 void registerWithBridge() {
-  if (strlen(kBridgeUrl) == 0) return;
+  if (bridgeBaseUrl.length() == 0) return; // address not learned yet
   if (WiFi.status() != WL_CONNECTED) return;
 
   JsonDocument doc;
@@ -462,7 +487,7 @@ void registerWithBridge() {
   serializeJson(doc, payload);
 
   HTTPClient http;
-  String url = String(kBridgeUrl) + "/register";
+  String url = bridgeBaseUrl + "/register";
   http.begin(url);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", String("Bearer ") + kToken);
@@ -530,15 +555,13 @@ String wideVaneToStr(uint8_t v) {
   }
 }
 
-// Decode the just-captured frame (in irResults) into a schema-v1 config and
-// record it as the reported state. Bumps configId so the bridge sees a fresh
-// transmission event and flags drift; does NOT transmit.
 // Push an observed config straight to the bridge's POST /observed. This is the
 // low-latency path: the UI reflects a remote press within one round-trip instead
 // of waiting for the bridge's (now gentle) reconcile poll. Best-effort — if it
-// fails, the periodic GET /config reconcile is the backstop.
+// fails (or the bridge address isn't learned yet), the periodic GET /config
+// reconcile is the backstop.
 void pushObserved(const String& configJson) {
-  if (strlen(kBridgeUrl) == 0) return;
+  if (bridgeBaseUrl.length() == 0) return; // address not learned yet
   if (WiFi.status() != WL_CONNECTED) return;
 
   // Body: { "id", "configId", "config": <configJson> }. configJson is already
@@ -547,7 +570,7 @@ void pushObserved(const String& configJson) {
                    ",\"config\":" + configJson + "}";
 
   HTTPClient http;
-  String url = String(kBridgeUrl) + "/observed";
+  String url = bridgeBaseUrl + "/observed";
   http.begin(url);
   http.addHeader("Content-Type", "application/json");
   http.addHeader("Authorization", String("Bearer ") + kToken);
@@ -560,6 +583,9 @@ void pushObserved(const String& configJson) {
   http.end();
 }
 
+// Decode the just-captured frame (in irResults) into a schema-v1 config and
+// record it as the reported state. Bumps configId so the bridge sees a fresh
+// transmission event and flags drift; does NOT transmit.
 void recordObservedFromRemote() {
   acDecoder.setRaw(irResults.state);
 
@@ -648,9 +674,10 @@ void setup() {
   server.on("/identify", HTTP_POST, handleIdentify);
   server.on("/resend",   HTTP_POST, handleResend);
 
-  // Collect the Authorization header so isAuthorized() can read it.
-  const char* headerKeys[] = {"Authorization"};
-  server.collectHeaders(headerKeys, 1);
+  // Collect Authorization (for isAuthorized) and X-Bridge-Port (so an
+  // authenticated request can teach us the bridge's listening port).
+  const char* headerKeys[] = {"Authorization", "X-Bridge-Port"};
+  server.collectHeaders(headerKeys, 2);
 
   server.begin();
   Serial.println("HTTP server started.");
