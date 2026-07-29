@@ -10,8 +10,8 @@
  *       bridge; this unit transmits what it is told and reports what it last
  *       transmitted OR last observed from the remote. Observed frames are
  *       recorded but never re-transmitted (the AC already obeyed its remote),
- *       and the bridge learns them on its normal GET /config reconcile poll —
- *       so no new bridge/UI endpoint is required.
+ *       and are pushed to the bridge's POST /observed endpoint so the UI updates
+ *       within a round-trip; the periodic GET /config reconcile is the backstop.
  *
  * Design decisions baked in here (see chat for rationale):
  *   - Discovery: advertises an mDNS service (_acctrl._tcp) with TXT metadata
@@ -53,7 +53,11 @@ const char* password   = SECRET_PASSWORD;
 const char* kToken      = SECRET_AC_TOKEN;
 const char* kDeviceId   = "ac-basement";
 const char* kLocation   = "basement";
-const char* kBridgeUrl  = "http://bridge.local:3000";
+// Use the bridge host's LAN IP, NOT "bridge.local": the ESP32 HTTPClient resolves
+// hostnames via ordinary DNS (the router), which does not answer mDNS ".local"
+// names, so "bridge.local" fails with a generic "connection refused". Give the
+// bridge machine a DHCP reservation so this IP stays put.
+const char* kBridgeUrl  = "http://192.168.50.32:3000";
 
 // --- IR SENDER CONFIGURATION ---
 // GPIO 7 on Seeed XIAO ESP32-S3 is labeled physically as "D8".
@@ -387,6 +391,59 @@ void handleRoot() {
 }
 
 // ---------------------------------------------------------------------------
+// Connectivity diagnostic. HTTPClient collapses every failure into "connection
+// refused", so this probes the layers separately and prints exactly what the
+// firmware is targeting — confirming the flashed kBridgeUrl, DNS resolution, and
+// raw TCP reachability, with timings that distinguish a refusal (fast RST) from
+// a dropped packet (slow timeout).
+// ---------------------------------------------------------------------------
+void probeBridge() {
+  Serial.printf("[probe] kBridgeUrl = \"%s\"\n", kBridgeUrl);
+  Serial.print  ("[probe] localIP="); Serial.print(WiFi.localIP());
+  Serial.print  (" gateway=");        Serial.print(WiFi.gatewayIP());
+  Serial.print  (" dns=");            Serial.println(WiFi.dnsIP());
+
+  // Parse host + port out of "http://<host>:<port>[/...]".
+  String hostport = String(kBridgeUrl);
+  int scheme = hostport.indexOf("://");
+  if (scheme >= 0) hostport = hostport.substring(scheme + 3);
+  int slash = hostport.indexOf('/');
+  if (slash >= 0) hostport = hostport.substring(0, slash);
+  String host = hostport;
+  uint16_t port = 80;
+  int colon = hostport.indexOf(':');
+  if (colon >= 0) {
+    host = hostport.substring(0, colon);
+    port = (uint16_t)hostport.substring(colon + 1).toInt();
+  }
+  Serial.printf("[probe] parsed host='%s' port=%u\n", host.c_str(), port);
+
+  // Resolve (an IP literal returns immediately; a name goes to lwip DNS, which
+  // does NOT answer mDNS ".local").
+  IPAddress ip;
+  unsigned long t0 = millis();
+  if (!WiFi.hostByName(host.c_str(), ip)) {
+    Serial.printf("[probe] DNS FAILED for '%s' after %lums\n", host.c_str(), millis() - t0);
+    return;
+  }
+  Serial.printf("[probe] resolved '%s' -> %s in %lums\n",
+                host.c_str(), ip.toString().c_str(), millis() - t0);
+
+  // Raw TCP connect, independent of HTTP. Fast fail => refused (RST / closed
+  // port); slow fail (seconds) => SYN dropped in transit (firewall/isolation).
+  WiFiClient client;
+  t0 = millis();
+  if (client.connect(ip, port)) {
+    Serial.printf("[probe] TCP connect OK to %s:%u in %lums\n",
+                  ip.toString().c_str(), port, millis() - t0);
+    client.stop();
+  } else {
+    Serial.printf("[probe] TCP connect FAILED to %s:%u after %lums\n",
+                  ip.toString().c_str(), port, millis() - t0);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Self-registration with the desktop bridge (best-effort, non-blocking-ish).
 // ---------------------------------------------------------------------------
 void registerWithBridge() {
@@ -413,8 +470,8 @@ void registerWithBridge() {
   if (code > 0) {
     Serial.printf("Registered with bridge (%d).\n", code);
   } else {
-    Serial.printf("Bridge registration failed: %s\n",
-                  http.errorToString(code).c_str());
+    Serial.printf("Bridge registration failed (%s): %s\n",
+                  url.c_str(), http.errorToString(code).c_str());
   }
   http.end();
 }
@@ -476,6 +533,33 @@ String wideVaneToStr(uint8_t v) {
 // Decode the just-captured frame (in irResults) into a schema-v1 config and
 // record it as the reported state. Bumps configId so the bridge sees a fresh
 // transmission event and flags drift; does NOT transmit.
+// Push an observed config straight to the bridge's POST /observed. This is the
+// low-latency path: the UI reflects a remote press within one round-trip instead
+// of waiting for the bridge's (now gentle) reconcile poll. Best-effort — if it
+// fails, the periodic GET /config reconcile is the backstop.
+void pushObserved(const String& configJson) {
+  if (strlen(kBridgeUrl) == 0) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  // Body: { "id", "configId", "config": <configJson> }. configJson is already
+  // serialized, so splice it in rather than re-parsing it into a JsonDocument.
+  String payload = String("{\"id\":\"") + kDeviceId + "\",\"configId\":" + configId +
+                   ",\"config\":" + configJson + "}";
+
+  HTTPClient http;
+  String url = String(kBridgeUrl) + "/observed";
+  http.begin(url);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", String("Bearer ") + kToken);
+  int code = http.POST(payload);
+  if (code > 0) {
+    Serial.printf("Pushed observed config to bridge (%d).\n", code);
+  } else {
+    Serial.printf("Observed push failed (%s): %s\n", url.c_str(), http.errorToString(code).c_str());
+  }
+  http.end();
+}
+
 void recordObservedFromRemote() {
   acDecoder.setRaw(irResults.state);
 
@@ -499,9 +583,8 @@ void recordObservedFromRemote() {
 
   Serial.printf("Observed remote command #%u: %s\n", configId, lastConfigJson.c_str());
 
-  // Nudge the bridge (refreshes lastSeen + unitConfigId) so drift is noticed at
-  // the next reconcile rather than only after a stale timeout.
-  registerWithBridge();
+  // Relay to the bridge immediately so the UI updates within a round-trip.
+  pushObserved(canonical);
 }
 
 // ---------------------------------------------------------------------------
@@ -576,6 +659,7 @@ void setup() {
   irrecv.enableIRIn();
   Serial.printf("IR receiver listening on GPIO %d\n", kIrRecvPin);
 
+  probeBridge();          // one-shot connectivity diagnostic on boot
   registerWithBridge();
   lastHeartbeatMs = millis();
 }
