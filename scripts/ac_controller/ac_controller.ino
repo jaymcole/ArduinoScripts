@@ -4,9 +4,14 @@
  *          SG15H / MSZ-FH09NA.
  *
  * Role: accept a full AC config object from the desktop bridge and transmit
- *       it over IR. All intelligence (scheduling, scenes, history, UI) lives
- *       in the bridge; this unit only transmits what it is told and reports
- *       what it last transmitted.
+ *       it over IR, AND watch the AC's original remote via an IR receiver so
+ *       manual remote presses are decoded and recorded as the unit's reported
+ *       state. All intelligence (scheduling, scenes, history, UI) lives in the
+ *       bridge; this unit transmits what it is told and reports what it last
+ *       transmitted OR last observed from the remote. Observed frames are
+ *       recorded but never re-transmitted (the AC already obeyed its remote),
+ *       and the bridge learns them on its normal GET /config reconcile poll —
+ *       so no new bridge/UI endpoint is required.
  *
  * Design decisions baked in here (see chat for rationale):
  *   - Discovery: advertises an mDNS service (_acctrl._tcp) with TXT metadata
@@ -33,6 +38,8 @@
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <IRremoteESP8266.h>
+#include <IRrecv.h>
+#include <IRutils.h>
 #include <ir_Mitsubishi.h>
 #include "../secrets/secrets.h"
 
@@ -44,13 +51,23 @@
 const char* ssid       = SECRET_SSID;
 const char* password   = SECRET_PASSWORD;
 const char* kToken      = SECRET_AC_TOKEN;
-const char* kDeviceId   = SECRET_DEVICE_ID;
-const char* kLocation   = SECRET_DEVICE_LOCATION;
-const char* kBridgeUrl  = SECRET_BRIDGE_URL;
+const char* kDeviceId   = "ac-basement";
+const char* kLocation   = "basement";
+const char* kBridgeUrl  = "http://bridge.local:3000";
 
 // --- IR SENDER CONFIGURATION ---
 // GPIO 7 on Seeed XIAO ESP32-S3 is labeled physically as "D8".
 const uint16_t kIrLedPin = 7;
+
+// --- IR RECEIVER CONFIGURATION ---
+// GPIO 44 (labeled "RX"/"D7" on the XIAO ESP32-S3). This lets the unit "watch"
+// the AC's original remote: whatever the human presses on the remote, we decode
+// and record as the unit's reported state so the bridge (and thus the UI) learns
+// the real machine state on its next reconcile poll. Values chosen to match the
+// tested ir_reader.ino sketch.
+const uint16_t kIrRecvPin        = 44;
+const uint16_t kCaptureBufferSize = 1024;
+const uint8_t  kIrRecvTimeoutMs   = 15;
 
 // Onboard user LED for POST /identify (XIAO ESP32-S3 user LED is GPIO 21,
 // active LOW). Falls back to LED_BUILTIN if the board defines one.
@@ -62,6 +79,14 @@ const uint8_t kStatusLedPin = 21;
 const bool kStatusLedActiveLow = true;
 
 IRMitsubishiAC ac(kIrLedPin);
+
+// IR receiver + a decode-only AC object. The decoder is a SEPARATE instance
+// (dummy pin 0, never transmits) so decoding a captured frame can never disturb
+// the transmit object `ac`'s staged state.
+IRrecv irrecv(kIrRecvPin, kCaptureBufferSize, kIrRecvTimeoutMs, true);
+decode_results irResults;
+IRMitsubishiAC acDecoder(0);
+
 WebServer server(80);
 Preferences prefs;
 
@@ -225,7 +250,12 @@ bool applyConfigDoc(JsonDocument& doc, String& err) {
   } else {
     ac.off();
   }
+  // Silence the receiver across our own emission so we don't "hear" ourselves
+  // and record our own transmission as if it were a remote press. enableIRIn()
+  // also flushes any partial capture the send may have injected.
+  irrecv.disableIRIn();
   ac.send();
+  irrecv.enableIRIn();
 
   // Persist a canonical copy for read-back / reconciliation.
   String canonical;
@@ -390,6 +420,91 @@ void registerWithBridge() {
 }
 
 // ---------------------------------------------------------------------------
+// Observing the AC's original remote
+//
+// When someone uses the physical remote, the AC changes state without the bridge
+// knowing. We capture that IR frame, decode it, and record it as this unit's
+// reported config (same store as a bridge push, but WITHOUT re-transmitting —
+// the AC already obeyed its own remote). The bridge learns it on the next GET
+// /config reconcile poll; the UI then shows the real state and an "out of sync"
+// badge if it differs from the last commanded config. So there is intentionally
+// no new bridge/UI endpoint: this rides the existing reported-config path.
+// ---------------------------------------------------------------------------
+
+// Map decoded library constants back to the schema-v1 string vocabulary that the
+// transmit path (and the bridge validator) already speak.
+String modeToStr(uint8_t m) {
+  switch (m) {
+    case kMitsubishiAcAuto: return "auto";
+    case kMitsubishiAcCool: return "cool";
+    case kMitsubishiAcHeat: return "heat";
+    case kMitsubishiAcDry:  return "dry";
+    case kMitsubishiAcFan:  return "fan"; // fan-only; a valid Mode in the UI type
+    default:                return "cool";
+  }
+}
+
+String fanToStr(uint8_t f) {
+  if (f == kMitsubishiAcFanAuto)   return "auto";
+  if (f == kMitsubishiAcFanSilent) return "silent";
+  if (f >= 1 && f <= 4)            return String(f);
+  return "auto";
+}
+
+// Vertical vane: mirrors parseVaneVert() (auto=0, 1..5, swing=7).
+String vaneVertToStr(uint8_t v) {
+  if (v == kMitsubishiAcVaneAuto)  return "auto";
+  if (v == kMitsubishiAcVaneSwing) return "swing";
+  if (v >= 1 && v <= 5)            return String(v);
+  return "auto";
+}
+
+// Horizontal wide vane: mirrors parseVaneHoriz()'s numbering.
+String wideVaneToStr(uint8_t v) {
+  switch (v) {
+    case kMitsubishiAcWideVaneLeftMax:  return "left";
+    case kMitsubishiAcWideVaneLeft:     return "mleft";
+    case kMitsubishiAcWideVaneMiddle:   return "middle";
+    case kMitsubishiAcWideVaneRight:    return "mright";
+    case kMitsubishiAcWideVaneRightMax: return "right";
+    case kMitsubishiAcWideVaneWide:     return "wide";
+    case kMitsubishiAcWideVaneAuto:     return "auto";
+    default:                            return "auto";
+  }
+}
+
+// Decode the just-captured frame (in irResults) into a schema-v1 config and
+// record it as the reported state. Bumps configId so the bridge sees a fresh
+// transmission event and flags drift; does NOT transmit.
+void recordObservedFromRemote() {
+  acDecoder.setRaw(irResults.state);
+
+  JsonDocument doc;
+  doc["schema"]    = CONFIG_SCHEMA_VERSION;
+  doc["power"]     = acDecoder.getPower() ? "on" : "off";
+  doc["mode"]      = modeToStr(acDecoder.getMode());
+  doc["temp"]      = (int)lround(acDecoder.getTemp());
+  doc["fan"]       = fanToStr(acDecoder.getFan());
+  doc["vaneVert"]  = vaneVertToStr(acDecoder.getVane());
+  doc["vaneHoriz"] = wideVaneToStr(acDecoder.getWideVane());
+
+  String canonical;
+  serializeJson(doc, canonical);
+
+  lastConfigJson   = canonical;
+  hasAppliedConfig = true;
+  configId++;
+  prefs.putString("lastConfig", lastConfigJson);
+  prefs.putUInt("configId", configId);
+
+  Serial.printf("Observed remote command #%u: %s\n", configId, lastConfigJson.c_str());
+
+  // Nudge the bridge (refreshes lastSeen + unitConfigId) so drift is noticed at
+  // the next reconcile rather than only after a stale timeout.
+  registerWithBridge();
+}
+
+// ---------------------------------------------------------------------------
 // Setup / loop
 // ---------------------------------------------------------------------------
 void setup() {
@@ -451,12 +566,29 @@ void setup() {
   server.begin();
   Serial.println("HTTP server started.");
 
+  // Start listening for the AC's original remote.
+  irrecv.enableIRIn();
+  Serial.printf("IR receiver listening on GPIO %d\n", kIrRecvPin);
+
   registerWithBridge();
   lastHeartbeatMs = millis();
 }
 
 void loop() {
   server.handleClient();
+
+  // Capture commands from the AC's own remote so the bridge/UI learn the real
+  // machine state. Only Mitsubishi AC frames are meaningful; ignore stray IR.
+  if (irrecv.decode(&irResults)) {
+    if (irResults.decode_type == decode_type_t::MITSUBISHI_AC) {
+      Serial.println("Captured Mitsubishi AC command from the remote.");
+      recordObservedFromRemote();
+    } else {
+      Serial.printf("Ignoring non-Mitsubishi IR: %s\n",
+                    typeToString(irResults.decode_type).c_str());
+    }
+    irrecv.resume();
+  }
 
   // Periodic heartbeat / re-registration (survives DHCP IP changes and lets
   // the bridge detect reboots).
