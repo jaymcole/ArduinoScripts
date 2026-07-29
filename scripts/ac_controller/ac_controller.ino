@@ -33,6 +33,7 @@
 
 #include <Arduino.h>
 #include <WiFi.h>
+#include <esp_system.h>   // esp_reset_reason() for boot diagnostics
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
@@ -45,7 +46,7 @@
 #include "../secrets/secrets.h"
 
 // --- Firmware identity ---
-#define FIRMWARE_VERSION "1.0.0"
+#define FIRMWARE_VERSION "1.1.0"
 #define CONFIG_SCHEMA_VERSION 1
 
 // --- WiFi / identity (from secrets.h) ---
@@ -578,7 +579,11 @@ void pushObserved(const String& configJson) {
   if (code > 0) {
     Serial.printf("Pushed observed config to bridge (%d).\n", code);
   } else {
-    Serial.printf("Observed push failed (%s): %s\n", url.c_str(), http.errorToString(code).c_str());
+    // Include link state so a push failure can be correlated with WiFi health
+    // (e.g. failing while RSSI is very low, or status != connected).
+    Serial.printf("Observed push failed (%s): %s [wifiStatus=%d RSSI=%d dBm]\n",
+                  url.c_str(), http.errorToString(code).c_str(),
+                  WiFi.status(), WiFi.RSSI());
   }
   http.end();
 }
@@ -614,6 +619,48 @@ void recordObservedFromRemote() {
 }
 
 // ---------------------------------------------------------------------------
+// WiFi diagnostics. These distinguish the three look-alike failure modes:
+//   - power brownout  -> boot reset reason is ESP_RST_BROWNOUT
+//   - weak/congested  -> low RSSI at GOT_IP, slow associate
+//   - AP deauth/steer -> STA_DISCONNECTED with a reason code (e.g. 15 = 4-way
+//                        handshake timeout, 2 = auth expire, 8 = assoc leave)
+// ---------------------------------------------------------------------------
+const char* resetReasonStr(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:  return "power-on";
+    case ESP_RST_EXT:      return "external";
+    case ESP_RST_SW:       return "software";
+    case ESP_RST_PANIC:    return "panic/exception";
+    case ESP_RST_INT_WDT:  return "interrupt watchdog";
+    case ESP_RST_TASK_WDT: return "task watchdog";
+    case ESP_RST_WDT:      return "other watchdog";
+    case ESP_RST_DEEPSLEEP:return "deep-sleep wake";
+    case ESP_RST_BROWNOUT: return "BROWNOUT (power!)";
+    case ESP_RST_SDIO:     return "sdio";
+    default:               return "unknown";
+  }
+}
+
+void onWiFiEvent(WiFiEvent_t event, WiFiEventInfo_t info) {
+  switch (event) {
+    case ARDUINO_EVENT_WIFI_STA_CONNECTED:
+      Serial.println("[wifi] associated to AP");
+      break;
+    case ARDUINO_EVENT_WIFI_STA_GOT_IP:
+      Serial.printf("[wifi] got IP %s  RSSI %d dBm  ch %d\n",
+                    WiFi.localIP().toString().c_str(), WiFi.RSSI(), WiFi.channel());
+      break;
+    case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
+      // reason codes: https://docs.espressif.com wifi_err_reason_t
+      Serial.printf("[wifi] DISCONNECTED reason=%d\n",
+                    info.wifi_sta_disconnected.reason);
+      break;
+    default:
+      break;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Setup / loop
 // ---------------------------------------------------------------------------
 void setup() {
@@ -624,6 +671,10 @@ void setup() {
   for (uint8_t i = 0; i < 20 && !Serial; i++) {
     delay(50); // up to ~1s, then continue with or without a host
   }
+
+  // Why did we (re)boot? A BROWNOUT here points at the power supply/cable, the
+  // #1 cause of intermittent WiFi flakiness that clears after a few restarts.
+  Serial.printf("[boot] reset reason: %s\n", resetReasonStr(esp_reset_reason()));
 
   pinMode(kStatusLedPin, OUTPUT);
   digitalWrite(kStatusLedPin, kStatusLedActiveLow ? HIGH : LOW); // off
@@ -637,22 +688,35 @@ void setup() {
   // hasAppliedConfig stays false: nothing has been transmitted THIS boot.
 
   // Connect to WiFi.
+  WiFi.onEvent(onWiFiEvent);        // log associate / got-IP / disconnect(reason)
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);      // recover from transient drops without a reboot
   // Disable WiFi modem power-save. By default the ESP32 parks its radio between
   // AP beacons, which adds intermittent multi-second latency spikes to inbound
   // HTTP — the bridge's reconcile polls would occasionally stall for seconds.
   // This unit is mains-powered, so keep the radio always-on for snappy, reliable
-  // responses.
+  // responses. (Note: this raises average current; if the supply is marginal it
+  // can trigger brownouts — watch the boot reset reason above.)
   WiFi.setSleep(false);
   WiFi.begin(ssid, password);
   Serial.print("Connecting to WiFi");
+  unsigned long wifiStart = millis();
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
     Serial.print(".");
+    // Don't hang forever on a flaky associate: after 20s, kick a fresh attempt
+    // so a bad DHCP/handshake round can't wedge boot indefinitely.
+    if (millis() - wifiStart > 20000) {
+      Serial.println("\n[wifi] not connected after 20s — retrying begin()");
+      WiFi.disconnect(true);
+      delay(200);
+      WiFi.begin(ssid, password);
+      wifiStart = millis();
+    }
   }
-  Serial.println("\nWiFi connected.");
-  Serial.print("IP Address: ");
-  Serial.println(WiFi.localIP());
+  Serial.printf("\nWiFi connected in %lums. IP %s  RSSI %d dBm  ch %d\n",
+                millis() - wifiStart, WiFi.localIP().toString().c_str(),
+                WiFi.RSSI(), WiFi.channel());
 
   // mDNS: hostname http://<deviceId>.local/ AND a browsable service so the
   // bridge can discover every unit with a single _acctrl._tcp query.
