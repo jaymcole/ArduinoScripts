@@ -46,7 +46,7 @@
 #include "../secrets/secrets.h"
 
 // --- Firmware identity ---
-#define FIRMWARE_VERSION "1.1.0"
+#define FIRMWARE_VERSION "1.1.1"
 #define CONFIG_SCHEMA_VERSION 1
 
 // --- WiFi / identity (from secrets.h) ---
@@ -70,16 +70,19 @@ String   bridgeBaseUrl = "";
 const uint16_t kDefaultBridgePort = 3000;
 
 // --- IR SENDER CONFIGURATION ---
-// GPIO 7 on Seeed XIAO ESP32-S3 is labeled physically as "D8".
-const uint16_t kIrLedPin = 7;
+// Use the XIAO board's physical pin alias (D8) rather than a raw GPIO number so
+// the sketch stays portable across XIAO boards: D8 = GPIO7 on the ESP32-S3 and
+// GPIO19 on the ESP32-C6. Hardcoding raw GPIO numbers breaks when swapping
+// boards (e.g. GPIO44 does not exist on the C6).
+const uint16_t kIrLedPin = D8;
 
 // --- IR RECEIVER CONFIGURATION ---
-// GPIO 44 (labeled "RX"/"D7" on the XIAO ESP32-S3). This lets the unit "watch"
-// the AC's original remote: whatever the human presses on the remote, we decode
-// and record as the unit's reported state so the bridge (and thus the UI) learns
-// the real machine state on its next reconcile poll. Values chosen to match the
-// tested ir_reader.ino sketch.
-const uint16_t kIrRecvPin        = 44;
+// Physical pin "RX"/"D7" on the XIAO (D7 = GPIO44 on the ESP32-S3, GPIO17 on the
+// ESP32-C6). This lets the unit "watch" the AC's original remote: whatever the
+// human presses on the remote, we decode and record as the unit's reported state
+// so the bridge (and thus the UI) learns the real machine state on its next
+// reconcile poll. Using the D7 alias keeps it board-portable.
+const uint16_t kIrRecvPin        = D7;
 const uint16_t kCaptureBufferSize = 1024;
 const uint8_t  kIrRecvTimeoutMs   = 15;
 
