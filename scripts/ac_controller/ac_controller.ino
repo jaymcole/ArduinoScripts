@@ -1,7 +1,7 @@
 /*
- * ESP32-S3 AC Controller — "dumb" IR transmitter for a Mitsubishi minisplit.
- * Targets: Seeed Studio XIAO ESP32-S3 (IR LED on GPIO 7) and Mitsubishi
- *          SG15H / MSZ-FH09NA.
+ * ESP32-C6 AC Controller — "dumb" IR transmitter for a Mitsubishi minisplit.
+ * Targets: Seeed Studio XIAO ESP32-C6 (IR LED on D8/GPIO19, IR receiver on
+ *          D7/GPIO17) and Mitsubishi SG15H / MSZ-FH09NA.
  *
  * Role: accept a full AC config object from the desktop bridge and transmit
  *       it over IR, AND watch the AC's original remote via an IR receiver so
@@ -25,7 +25,24 @@
  *     read-back/reconciliation but is NOT auto-transmitted (a power blip must
  *     not turn the AC on at 3am). Use POST /resend to replay it explicitly.
  *
- * IR is fire-and-forget: the AC never acknowledges. The bridge treats every
+ * Transmit reliability (full rationale in MitsubishiIrRmt.h):
+ *   - The waveform is clocked out by the ESP32 RMT peripheral rather than
+ *     bit-banged in software. On this single-core C6 the WiFi stack, lwIP,
+ *     esp_timer and loop() all share one CPU, and a task switch landing inside a
+ *     450us mark stretched it past the AC's decode tolerance — corrupting the
+ *     frame with no error surfacing anywhere, since IRsend::send() returns void.
+ *     RMT makes the timing immune to whatever the CPU is doing.
+ *   - Every transmission is VERIFIED by listening to our own emission on the IR
+ *     receiver and comparing the decoded 18 bytes against what we staged. That
+ *     turns a silent failure into an observable one, and makes retrying cheap:
+ *     if the readback is wrong the AC never accepted the frame and so never
+ *     beeped, and the retry supplies the beep the user expected — not a second.
+ *   - Repeats within one burst are NOT "sending the command twice". They ride
+ *     the protocol's own 15.5ms repeat gap, exactly as the physical remote does,
+ *     so the AC collapses the burst into one command and one beep.
+ *
+ * IR remains fire-and-forget at the AC itself: verification proves we emitted a
+ * clean frame, not that the AC's receiver saw it. The bridge still treats every
  * push as best-effort and reconciles against GET /config + configId.
  *
  * Library note: uses ArduinoJson v7 (JsonDocument). Install via Library Mgr.
@@ -43,10 +60,11 @@
 #include <IRrecv.h>
 #include <IRutils.h>
 #include <ir_Mitsubishi.h>
+#include "MitsubishiIrRmt.h"
 #include "../secrets/secrets.h"
 
 // --- Firmware identity ---
-#define FIRMWARE_VERSION "1.1.1"
+#define FIRMWARE_VERSION "1.2.0"
 #define CONFIG_SCHEMA_VERSION 1
 
 // --- WiFi / identity (from secrets.h) ---
@@ -76,6 +94,33 @@ const uint16_t kDefaultBridgePort = 3000;
 // boards (e.g. GPIO44 does not exist on the C6).
 const uint16_t kIrLedPin = D8;
 
+// `ac` below is a state builder only, never a transmitter, so it is constructed
+// on a dummy pin and never begin()'d — exactly like the decoder instance. This
+// keeps IRsend's software bit-banger away from the real IR LED, which belongs
+// to the RMT transmitter.
+const uint16_t kIrStatePin = 0;
+
+// --- Transmit reliability tuning ---
+// Frames per burst = repeats + 1. The physical remote sends 2 frames per press
+// (repeats == 1), so that is the faithful default for a first attempt. A retry
+// escalates: the first attempt demonstrably failed, so there is no beep to
+// double and extra frames are pure upside against range or ambient-IR misses.
+const uint16_t kIrRepeatsFirst = 1;   // 2 frames, ~420ms
+const uint16_t kIrRepeatsRetry = 3;   // 4 frames, ~840ms
+const uint8_t  kIrMaxAttempts  = 3;   // worst case ~2.3s inside the HTTP handler
+// NOTE: the receiver sits inches from the LED, so readback could in principle be
+// distorted by saturation rather than by a real fault. If GET /health shows
+// tx.noCapture climbing on commands the AC visibly obeyed, that is what is
+// happening: set kIrMaxAttempts to 1, which keeps verification as pure telemetry
+// and stops it from retrying (and so double-beeping) on a false negative.
+// How long to wait for our own emission to come back through the IR receiver.
+// A burst ends with a 15.5ms gap, so the capture has normally already closed by
+// the time the send returns and this window is never fully spent.
+const uint16_t kIrVerifyWindowMs = 60;
+// Ignore captures for this long after a burst, so a self-echo that verification
+// did not consume can't be mistaken for a press on the AC's own remote.
+const uint16_t kIrSelfEchoGuardMs = 150;
+
 // --- IR RECEIVER CONFIGURATION ---
 // Physical pin "RX"/"D7" on the XIAO (D7 = GPIO44 on the ESP32-S3, GPIO17 on the
 // ESP32-C6). This lets the unit "watch" the AC's original remote: whatever the
@@ -95,7 +140,13 @@ const uint8_t kStatusLedPin = 21;
 #endif
 const bool kStatusLedActiveLow = true;
 
-IRMitsubishiAC ac(kIrLedPin);
+// Builds and holds the 18-byte Mitsubishi frame. Never transmits: MitsubishiIrRmt
+// owns the IR LED, and calling ac.send() would hand the pin back to the software
+// bit-banger this firmware exists to avoid.
+IRMitsubishiAC ac(kIrStatePin);
+
+// The actual transmitter: hardware-timed RMT output on the IR LED pin.
+MitsubishiIrRmt irTx(kIrLedPin);
 
 // IR receiver + a decode-only AC object. The decoder is a SEPARATE instance
 // (dummy pin 0, never transmits) so decoding a captured frame can never disturb
@@ -111,6 +162,30 @@ Preferences prefs;
 String   lastConfigJson = "";   // canonical JSON of the last applied config
 uint32_t configId       = 0;    // increments on every successful /config push
 bool     hasAppliedConfig = false; // false until a config is transmitted this boot
+
+// --- Transmit telemetry (exposed via GET /health) ---
+uint32_t txBurstsTotal     = 0;  // logical commands transmitted
+uint32_t txAttemptsTotal   = 0;  // individual bursts, retries included
+uint32_t txRetriesTotal    = 0;  // attempts beyond the first
+uint32_t txUnverifiedTotal = 0;  // commands that never verified — the one to watch
+uint32_t txNoCaptureTotal  = 0;  // attempts where we heard nothing back
+uint32_t txMismatchTotal   = 0;  // attempts where the readback differed
+uint32_t lastTxDurationUs  = 0;
+int32_t  lastTxOverrunUs   = 0;
+uint8_t  lastTxAttempts    = 0;
+bool     lastTxVerified    = false;
+unsigned long lastTxEndMs  = 0;
+
+// Result of reading our own emission back off the IR receiver. Declared up here
+// with the globals rather than beside verifyEmission(): Arduino injects generated
+// function prototypes immediately above the first function definition, so a type
+// named in a return position has to already exist at that point.
+enum VerifyOutcome {
+  kVerifyMatch,      // heard our exact frame back
+  kVerifyMismatch,   // heard a Mitsubishi frame, but not the one we sent
+  kVerifyGarbled,    // heard something that didn't decode as a Mitsubishi frame
+  kVerifyNoCapture,  // heard nothing at all
+};
 
 // --- Heartbeat bookkeeping ---
 const unsigned long kHeartbeatIntervalMs = 5UL * 60UL * 1000UL; // 5 min
@@ -212,6 +287,97 @@ bool isKnownKey(const String& k) {
 }
 
 // ---------------------------------------------------------------------------
+// Transmit + verify
+//
+// The IR receiver that watches the AC's original remote doubles as a readback
+// channel for our own emissions. After a burst we decode what we just heard and
+// compare it byte-for-byte against the frame we staged. If it doesn't match, the
+// AC didn't accept the frame either — which means it never beeped, so retrying
+// costs nothing the user can hear.
+// ---------------------------------------------------------------------------
+const char* verifyOutcomeStr(VerifyOutcome o) {
+  switch (o) {
+    case kVerifyMatch:     return "verified";
+    case kVerifyMismatch:  return "MISMATCH";
+    case kVerifyGarbled:   return "GARBLED";
+    default:               return "NO CAPTURE";
+  }
+}
+
+// Read back the burst we just emitted and judge it against `want`.
+VerifyOutcome verifyEmission(const uint8_t* want) {
+  VerifyOutcome outcome = kVerifyNoCapture;
+  const unsigned long deadline = millis() + kIrVerifyWindowMs;
+  while ((long)(millis() - deadline) < 0) {
+    if (irrecv.decode(&irResults)) {
+      if (irResults.decode_type != decode_type_t::MITSUBISHI_AC ||
+          irResults.bits != MitsubishiIrRmt::kStateLength * 8) {
+        outcome = kVerifyGarbled;
+      } else if (memcmp(irResults.state, want,
+                        MitsubishiIrRmt::kStateLength) != 0) {
+        outcome = kVerifyMismatch;
+      } else {
+        outcome = kVerifyMatch;
+      }
+      break;
+    }
+    delay(1);
+  }
+  // Always leave the receiver armed and empty. A capture left sitting here would
+  // be picked up by loop() and recorded as a remote press that never happened.
+  irrecv.resume();
+  return outcome;
+}
+
+// Transmit `want` until we can prove it went out cleanly, up to kIrMaxAttempts.
+// Records the outcome in the tx telemetry globals and returns true if verified.
+bool transmitVerified(const uint8_t* want) {
+  bool verified = false;
+  uint8_t attempt = 0;
+
+  txBurstsTotal++;
+  for (attempt = 1; attempt <= kIrMaxAttempts; attempt++) {
+    const uint16_t repeats = (attempt == 1) ? kIrRepeatsFirst : kIrRepeatsRetry;
+
+    // Arm the receiver first, so the only thing it can be holding afterwards is
+    // this burst. The receiver stays ENABLED across the send on purpose: hearing
+    // ourselves is now the readback channel, not something to suppress.
+    irrecv.resume();
+    irTx.send(want, repeats);
+
+    txAttemptsTotal++;
+    if (attempt > 1) txRetriesTotal++;
+    lastTxDurationUs = irTx.lastDurationUs();
+    lastTxOverrunUs  = irTx.lastOverrunUs();
+
+    const VerifyOutcome outcome = verifyEmission(want);
+    lastTxEndMs = millis();
+    if (outcome == kVerifyNoCapture) txNoCaptureTotal++;
+    if (outcome == kVerifyMismatch || outcome == kVerifyGarbled) txMismatchTotal++;
+
+    Serial.printf("[irtx] attempt %u/%u: %u frames, %luus (%+ldus vs expected) -> %s\n",
+                  attempt, kIrMaxAttempts, (unsigned)(repeats + 1),
+                  (unsigned long)lastTxDurationUs, (long)lastTxOverrunUs,
+                  verifyOutcomeStr(outcome));
+
+    if (outcome == kVerifyMatch) {
+      verified = true;
+      break;
+    }
+  }
+
+  if (!verified) {
+    txUnverifiedTotal++;
+    Serial.printf("[irtx] WARNING: command never verified after %u attempts\n",
+                  kIrMaxAttempts);
+  }
+
+  lastTxAttempts = verified ? attempt : kIrMaxAttempts;
+  lastTxVerified = verified;
+  return verified;
+}
+
+// ---------------------------------------------------------------------------
 // Apply a parsed config to the IR AC object and transmit. On success, stores
 // the canonical JSON + bumps configId. On failure, fills err and changes
 // nothing. `transmit` lets /resend reuse this without re-validating a body.
@@ -289,12 +455,10 @@ bool applyConfigDoc(JsonDocument& doc, String& err) {
   } else {
     ac.off();
   }
-  // Silence the receiver across our own emission so we don't "hear" ourselves
-  // and record our own transmission as if it were a remote press. enableIRIn()
-  // also flushes any partial capture the send may have injected.
-  irrecv.disableIRIn();
-  ac.send();
-  irrecv.enableIRIn();
+  // Hardware-timed transmit, then read our own emission back to confirm it.
+  // An unverified command still counts as applied — the frame did go out, we
+  // just couldn't prove it landed — but the caller is told so it can react.
+  transmitVerified(ac.getRaw());
 
   // Persist a canonical copy for read-back / reconciliation.
   String canonical;
@@ -336,8 +500,12 @@ void handleConfigPost() {
     return;
   }
 
+  // Report whether the emission was confirmed on the wire, so the bridge can
+  // flag (or re-push) a command that went out but could not be verified.
   server.send(200, "application/json",
-              String("{\"ok\":true,\"configId\":") + configId + "}");
+              String("{\"ok\":true,\"configId\":") + configId +
+              ",\"verified\":" + (lastTxVerified ? "true" : "false") +
+              ",\"attempts\":" + lastTxAttempts + "}");
 }
 
 void handleConfigGet() {
@@ -362,6 +530,22 @@ void handleHealth() {
   doc["uptimeSec"] = (uint32_t)(millis() / 1000);
   doc["configId"]  = configId;
   doc["applied"]   = hasAppliedConfig;
+
+  // Transmit health. `unverified` is the number that matters: commands the
+  // bridge was told about that we could not prove ever made it onto the wire.
+  // `lastOverrunUs` should stay near zero — a large value means even the RMT
+  // output was delayed, which points at something far more serious than jitter.
+  JsonObject tx = doc["tx"].to<JsonObject>();
+  tx["bursts"]         = txBurstsTotal;
+  tx["attempts"]       = txAttemptsTotal;
+  tx["retries"]        = txRetriesTotal;
+  tx["unverified"]     = txUnverifiedTotal;
+  tx["noCapture"]      = txNoCaptureTotal;
+  tx["mismatch"]       = txMismatchTotal;
+  tx["lastVerified"]   = lastTxVerified;
+  tx["lastAttempts"]   = lastTxAttempts;
+  tx["lastDurationUs"] = lastTxDurationUs;
+  tx["lastOverrunUs"]  = lastTxOverrunUs;
 
   String body;
   serializeJson(doc, body);
@@ -403,7 +587,9 @@ void handleResend() {
     return;
   }
   server.send(200, "application/json",
-              String("{\"ok\":true,\"configId\":") + configId + "}");
+              String("{\"ok\":true,\"configId\":") + configId +
+              ",\"verified\":" + (lastTxVerified ? "true" : "false") +
+              ",\"attempts\":" + lastTxAttempts + "}");
 }
 
 // Minimal, unauthed status page for eyeballing a unit in a browser.
@@ -682,7 +868,11 @@ void setup() {
   pinMode(kStatusLedPin, OUTPUT);
   digitalWrite(kStatusLedPin, kStatusLedActiveLow ? HIGH : LOW); // off
 
-  ac.begin();
+  // No ac.begin() on purpose — `ac` only builds frames. The IR LED belongs to
+  // the RMT transmitter, and begin()'ing IRsend on it would reclaim the GPIO.
+  if (!irTx.begin()) {
+    Serial.println("[irtx] FATAL: RMT transmitter unavailable; IR sends will fail.");
+  }
 
   // Load persisted state (for read-back only — we do NOT auto-transmit).
   prefs.begin("acctrl", false);
@@ -764,7 +954,12 @@ void loop() {
   // Capture commands from the AC's own remote so the bridge/UI learn the real
   // machine state. Only Mitsubishi AC frames are meaningful; ignore stray IR.
   if (irrecv.decode(&irResults)) {
-    if (irResults.decode_type == decode_type_t::MITSUBISHI_AC) {
+    // A capture landing right after our own burst is an echo of that burst, not
+    // a human at the remote. Verification normally consumes it; this guard covers
+    // a later frame in the burst arriving after we stopped looking.
+    if (millis() - lastTxEndMs < kIrSelfEchoGuardMs) {
+      Serial.println("Ignoring IR capture inside the post-transmit guard window.");
+    } else if (irResults.decode_type == decode_type_t::MITSUBISHI_AC) {
       Serial.println("Captured Mitsubishi AC command from the remote.");
       recordObservedFromRemote();
     } else {
