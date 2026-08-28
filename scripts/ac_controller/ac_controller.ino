@@ -70,7 +70,7 @@
 #include "../secrets/secrets.h"
 
 // --- Firmware identity ---
-#define FIRMWARE_VERSION "1.3.0"
+#define FIRMWARE_VERSION "1.3.1"
 #define CONFIG_SCHEMA_VERSION 1
 
 // --- WiFi / identity (from secrets.h) ---
@@ -94,7 +94,7 @@ char kHostname[32] = "";   // mDNS name; human-readable, from kLocation
 // Location IS still hardcoded: it is the human label ("which room is this?"),
 // which the chip cannot know. With the id now opaque, this is what names the
 // unit in the UI, so keep it meaningful and unique per device.
-const char* kLocation   = "basement";
+const char* kLocation   = "master-bedroom";
 
 // The id this unit reported BEFORE the move to chip-derived ids. Sent to the
 // bridge as "legacyId" so it can carry this device's stored config and its
@@ -104,7 +104,19 @@ const char* kLocation   = "basement";
 // Set this to whatever this specific unit used to be called, flash once, and
 // confirm the bridge logs `register_migrated`. It can be set to nullptr (or
 // left as-is, harmlessly) on any unit that has already migrated.
-const char* kLegacyDeviceId = "ac-basement";
+const char* kLegacyDeviceId = "ac-master-bedroom";
+
+// Result of reading our own emission back off the IR receiver. Declared this far
+// up — above every function definition, not beside verifyEmission() — because
+// Arduino injects its generated function prototypes immediately above the FIRST
+// function in the sketch. A type named in a prototype has to already exist at
+// that point, or the injected prototype fails to parse.
+enum VerifyOutcome {
+  kVerifyMatch,      // heard our exact frame back
+  kVerifyMismatch,   // heard a Mitsubishi frame, but not the one we sent
+  kVerifyGarbled,    // heard something that didn't decode as a Mitsubishi frame
+  kVerifyNoCapture,  // heard nothing at all
+};
 
 // Read the chip's eFuse MAC and build this unit's identity from it. Uses the
 // eFuse directly rather than WiFi.macAddress() so the id exists before the
@@ -222,17 +234,6 @@ int32_t  lastTxOverrunUs   = 0;
 uint8_t  lastTxAttempts    = 0;
 bool     lastTxVerified    = false;
 unsigned long lastTxEndMs  = 0;
-
-// Result of reading our own emission back off the IR receiver. Declared up here
-// with the globals rather than beside verifyEmission(): Arduino injects generated
-// function prototypes immediately above the first function definition, so a type
-// named in a return position has to already exist at that point.
-enum VerifyOutcome {
-  kVerifyMatch,      // heard our exact frame back
-  kVerifyMismatch,   // heard a Mitsubishi frame, but not the one we sent
-  kVerifyGarbled,    // heard something that didn't decode as a Mitsubishi frame
-  kVerifyNoCapture,  // heard nothing at all
-};
 
 // --- Heartbeat bookkeeping ---
 const unsigned long kHeartbeatIntervalMs = 5UL * 60UL * 1000UL; // 5 min
@@ -981,8 +982,8 @@ void setup() {
   // ids); the machine identity travels in the id/mac TXT records.
   if (MDNS.begin(kHostname)) {
     MDNS.addService("acctrl", "tcp", 80);
-    MDNS.addServiceTxt("acctrl", "tcp", "id", kDeviceId);
-    MDNS.addServiceTxt("acctrl", "tcp", "mac", kMacHex);
+    MDNS.addServiceTxt("acctrl", "tcp", "id", (const char*)kDeviceId);
+    MDNS.addServiceTxt("acctrl", "tcp", "mac", (const char*)kMacHex);
     MDNS.addServiceTxt("acctrl", "tcp", "loc", kLocation);
     MDNS.addServiceTxt("acctrl", "tcp", "fw", FIRMWARE_VERSION);
     Serial.printf("mDNS started: http://%s.local/  (service _acctrl._tcp)\n", kHostname);
