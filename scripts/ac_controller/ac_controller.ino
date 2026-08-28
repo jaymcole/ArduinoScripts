@@ -51,6 +51,12 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_system.h>   // esp_reset_reason() for boot diagnostics
+// esp_efuse_mac_get_default(): declared in esp_mac.h on ESP-IDF v5 (Arduino core
+// 3.x) and in esp_system.h on the older 4.x cores, so include the newer header
+// only where it exists rather than pinning this sketch to one core version.
+#if __has_include(<esp_mac.h>)
+  #include <esp_mac.h>
+#endif
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <HTTPClient.h>
@@ -64,15 +70,56 @@
 #include "../secrets/secrets.h"
 
 // --- Firmware identity ---
-#define FIRMWARE_VERSION "1.2.0"
+#define FIRMWARE_VERSION "1.3.0"
 #define CONFIG_SCHEMA_VERSION 1
 
 // --- WiFi / identity (from secrets.h) ---
 const char* ssid       = SECRET_SSID;
 const char* password   = SECRET_PASSWORD;
 const char* kToken      = SECRET_AC_TOKEN;
-const char* kDeviceId   = "ac-basement";
+
+// --- Device identity ---
+// The device id is DERIVED FROM THE CHIP, not typed in here. It is read at
+// runtime from the factory-burned eFuse MAC, so it is globally unique, survives
+// every reflash, and — crucially — cannot be got wrong: flashing this sketch to
+// the wrong board still produces that board's own id. A hardcoded id could be
+// (and was) left pointing at another unit, which made the bridge hand one
+// device's identity, schedules and commands to another.
+//
+// Filled in by initDeviceIdentity() before anything reports an id.
+char kDeviceId[16] = "";   // "ac-" + 12 hex digits + NUL
+char kMacHex[13]   = "";   // bare lowercase MAC, no separators
+char kHostname[32] = "";   // mDNS name; human-readable, from kLocation
+
+// Location IS still hardcoded: it is the human label ("which room is this?"),
+// which the chip cannot know. With the id now opaque, this is what names the
+// unit in the UI, so keep it meaningful and unique per device.
 const char* kLocation   = "basement";
+
+// The id this unit reported BEFORE the move to chip-derived ids. Sent to the
+// bridge as "legacyId" so it can carry this device's stored config and its
+// place in every schedule onto the new id, instead of treating a reflash as a
+// brand-new device and stranding them on an id nothing answers to.
+//
+// Set this to whatever this specific unit used to be called, flash once, and
+// confirm the bridge logs `register_migrated`. It can be set to nullptr (or
+// left as-is, harmlessly) on any unit that has already migrated.
+const char* kLegacyDeviceId = "ac-basement";
+
+// Read the chip's eFuse MAC and build this unit's identity from it. Uses the
+// eFuse directly rather than WiFi.macAddress() so the id exists before the
+// radio is up — boot logs, and any early failure path, can name the unit.
+void initDeviceIdentity() {
+  uint8_t mac[6] = {0};
+  esp_efuse_mac_get_default(mac);
+  snprintf(kMacHex, sizeof(kMacHex), "%02x%02x%02x%02x%02x%02x",
+           mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  snprintf(kDeviceId, sizeof(kDeviceId), "ac-%s", kMacHex);
+  // Keep the .local name readable and unchanged across this migration: it was
+  // "ac-<location>" when the id was hardcoded, so derive it from the location
+  // rather than the (now opaque) id. Existing bookmarks keep working.
+  snprintf(kHostname, sizeof(kHostname), "ac-%s", kLocation);
+}
 
 // The bridge's base URL is NOT hardcoded. It is learned at runtime from the
 // authenticated requests the bridge already makes to this unit: the source IP of
@@ -522,6 +569,7 @@ void handleHealth() {
   JsonDocument doc;
   doc["ok"]        = true;
   doc["id"]        = kDeviceId;
+  doc["mac"]       = kMacHex;
   doc["location"]  = kLocation;
   doc["firmware"]  = FIRMWARE_VERSION;
   doc["schema"]    = CONFIG_SCHEMA_VERSION;
@@ -600,7 +648,7 @@ void handleRoot() {
           "code{background:#eee;padding:2px 6px;border-radius:4px;}</style>";
   html += "</head><body>";
   html += "<h1>AC Controller</h1>";
-  html += "<p><b>ID:</b> " + String(kDeviceId) + "</p>";
+  html += "<p><b>ID:</b> " + String(kDeviceId) + " <i>(from chip MAC " + String(kMacHex) + ")</i></p>";
   html += "<p><b>Location:</b> " + String(kLocation) + "</p>";
   html += "<p><b>Firmware:</b> " FIRMWARE_VERSION "</p>";
   html += "<p><b>Config #:</b> " + String(configId) +
@@ -667,11 +715,17 @@ void registerWithBridge() {
 
   JsonDocument doc;
   doc["id"]       = kDeviceId;
+  doc["mac"]      = kMacHex;
   doc["location"] = kLocation;
   doc["ip"]       = WiFi.localIP().toString();
   doc["firmware"] = FIRMWARE_VERSION;
   doc["schema"]   = CONFIG_SCHEMA_VERSION;
   doc["configId"] = configId;
+  // Only sent while this unit still remembers its pre-MAC id; the bridge uses
+  // it once to migrate the old entry, then it is inert.
+  if (kLegacyDeviceId != nullptr && strcmp(kLegacyDeviceId, kDeviceId) != 0) {
+    doc["legacyId"] = kLegacyDeviceId;
+  }
 
   String payload;
   serializeJson(doc, payload);
@@ -861,6 +915,16 @@ void setup() {
     delay(50); // up to ~1s, then continue with or without a host
   }
 
+  // Identity first: everything that follows — boot logs, mDNS, registration —
+  // reports this unit's id, so derive it from the chip before any of it runs.
+  initDeviceIdentity();
+  Serial.printf("[boot] device id: %s  (chip MAC %s)  location: %s\n",
+                kDeviceId, kMacHex, kLocation);
+  if (kLegacyDeviceId != nullptr && strcmp(kLegacyDeviceId, kDeviceId) != 0) {
+    Serial.printf("[boot] reporting legacyId \"%s\" so the bridge can migrate this unit's "
+                  "config and schedules onto its chip-derived id\n", kLegacyDeviceId);
+  }
+
   // Why did we (re)boot? A BROWNOUT here points at the power supply/cable, the
   // #1 cause of intermittent WiFi flakiness that clears after a few restarts.
   Serial.printf("[boot] reset reason: %s\n", resetReasonStr(esp_reset_reason()));
@@ -911,14 +975,17 @@ void setup() {
                 millis() - wifiStart, WiFi.localIP().toString().c_str(),
                 WiFi.RSSI(), WiFi.channel());
 
-  // mDNS: hostname http://<deviceId>.local/ AND a browsable service so the
-  // bridge can discover every unit with a single _acctrl._tcp query.
-  if (MDNS.begin(kDeviceId)) {
+  // mDNS: hostname http://ac-<location>.local/ AND a browsable service so the
+  // bridge can discover every unit with a single _acctrl._tcp query. The
+  // hostname stays human-readable (and unchanged by the move to chip-derived
+  // ids); the machine identity travels in the id/mac TXT records.
+  if (MDNS.begin(kHostname)) {
     MDNS.addService("acctrl", "tcp", 80);
     MDNS.addServiceTxt("acctrl", "tcp", "id", kDeviceId);
+    MDNS.addServiceTxt("acctrl", "tcp", "mac", kMacHex);
     MDNS.addServiceTxt("acctrl", "tcp", "loc", kLocation);
     MDNS.addServiceTxt("acctrl", "tcp", "fw", FIRMWARE_VERSION);
-    Serial.printf("mDNS started: http://%s.local/  (service _acctrl._tcp)\n", kDeviceId);
+    Serial.printf("mDNS started: http://%s.local/  (service _acctrl._tcp)\n", kHostname);
   } else {
     Serial.println("Error setting up mDNS responder!");
   }
