@@ -37,6 +37,10 @@
  *     turns a silent failure into an observable one, and makes retrying cheap:
  *     if the readback is wrong the AC never accepted the frame and so never
  *     beeped, and the retry supplies the beep the user expected — not a second.
+ *     That bargain depends on a receiver being fitted. Boards without one are
+ *     detected (kIrReceiverMode) and send a single unverified burst instead:
+ *     there, a failed readback proves nothing, so retrying would only re-command
+ *     an AC that already obeyed — an extra beep per attempt, for no information.
  *   - Repeats within one burst are NOT "sending the command twice". They ride
  *     the protocol's own 15.5ms repeat gap, exactly as the physical remote does,
  *     so the AC collapses the burst into one command and one beep.
@@ -70,7 +74,7 @@
 #include "../secrets/secrets.h"
 
 // --- Firmware identity ---
-#define FIRMWARE_VERSION "1.3.1"
+#define FIRMWARE_VERSION "1.4.0"
 #define CONFIG_SCHEMA_VERSION 1
 
 // --- WiFi / identity (from secrets.h) ---
@@ -116,6 +120,16 @@ enum VerifyOutcome {
   kVerifyMismatch,   // heard a Mitsubishi frame, but not the one we sent
   kVerifyGarbled,    // heard something that didn't decode as a Mitsubishi frame
   kVerifyNoCapture,  // heard nothing at all
+};
+
+// Whether this board has the IR receiver populated. Not every unit in the fleet
+// does, and the receiver is what makes transmit verification possible at all —
+// see the kIrReceiverMode note below. Declared up here for the same reason as
+// VerifyOutcome above.
+enum IrReceiverMode {
+  kIrReceiverAuto,     // probe the pin at boot, then trust what we actually hear
+  kIrReceiverPresent,  // force on  (probe is wrong / receiver added later)
+  kIrReceiverAbsent,   // force off (board is known to have no receiver)
 };
 
 // Read the chip's eFuse MAC and build this unit's identity from it. Uses the
@@ -189,6 +203,32 @@ const uint16_t kIrSelfEchoGuardMs = 150;
 const uint16_t kIrRecvPin        = D7;
 const uint16_t kCaptureBufferSize = 1024;
 const uint8_t  kIrRecvTimeoutMs   = 15;
+
+// Not every board has that receiver populated, and transmit verification reads
+// our own emission back through it. On a board without one the readback can
+// never succeed, so every command burned all kIrMaxAttempts — 10 frames and
+// ~1.9s in the HTTP handler instead of 2 frames and ~340ms — and each retry was
+// a fresh command to an AC that had already obeyed the first burst, so the user
+// heard it beep once per attempt. It also reported every command as unverified
+// forever, which buries a real fault on the boards that do have a receiver.
+//
+// AUTO settles it without a per-board edit: probe the pin at boot, then let what
+// we actually hear override the probe in both directions. Force it either way
+// here for a board you know.
+const IrReceiverMode kIrReceiverMode = kIrReceiverAuto;
+
+// Give up on verification after this many consecutive commands that heard
+// nothing at all, when nothing has EVER been captured since boot. That second
+// condition is what makes this safe: a receiver that has decoded even one frame
+// is demonstrably there, so a run of silent bursts on it is a real fault worth
+// retrying, not absent hardware.
+const uint8_t kIrSilentBurstsGiveUp = 3;
+
+// Runtime receiver state. `irEverCaptured` is the evidence that outranks the
+// boot probe: hearing anything at all proves a receiver exists.
+bool    irReceiverPresent = false;  // set by setup(); gates verification
+bool    irEverCaptured    = false;  // any IR decoded since boot
+uint8_t irSilentBursts    = 0;      // consecutive bursts that heard nothing
 
 // Onboard user LED for POST /identify (XIAO ESP32-S3 user LED is GPIO 21,
 // active LOW). Falls back to LED_BUILTIN if the board defines one.
@@ -335,6 +375,27 @@ bool isKnownKey(const String& k) {
 }
 
 // ---------------------------------------------------------------------------
+// Is the IR receiver actually populated on this board?
+//
+// A TSOP-style receiver idles its output HIGH and holds the pin there against
+// the ESP32's internal pulldown; an unpopulated header has nothing to fight the
+// pulldown, so the pin reads LOW. Sampled repeatedly rather than once because a
+// receiver that happens to be seeing IR right now (a remote in use, sunlight)
+// drives its output LOW in bursts, and one unlucky read must not condemn it.
+//
+// Must run BEFORE irrecv.enableIRIn(), which takes the pin over.
+// ---------------------------------------------------------------------------
+bool probeIrReceiver() {
+  pinMode(kIrRecvPin, INPUT_PULLDOWN);
+  delay(5); // let the pin settle after the mode change
+  for (uint8_t i = 0; i < 25; i++) {
+    if (digitalRead(kIrRecvPin) == HIGH) return true;
+    delay(2);
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
 // Transmit + verify
 //
 // The IR receiver that watches the AC's original remote doubles as a readback
@@ -358,6 +419,9 @@ VerifyOutcome verifyEmission(const uint8_t* want) {
   const unsigned long deadline = millis() + kIrVerifyWindowMs;
   while ((long)(millis() - deadline) < 0) {
     if (irrecv.decode(&irResults)) {
+      // Anything at all decoding here proves a receiver is wired up, whatever
+      // the boot probe concluded and whatever the frame turns out to contain.
+      irEverCaptured = true;
       if (irResults.decode_type != decode_type_t::MITSUBISHI_AC ||
           irResults.bits != MitsubishiIrRmt::kStateLength * 8) {
         outcome = kVerifyGarbled;
@@ -384,6 +448,26 @@ bool transmitVerified(const uint8_t* want) {
   uint8_t attempt = 0;
 
   txBurstsTotal++;
+
+  // No receiver: send once, exactly as the physical remote does, and don't
+  // pretend to check. Retrying here would re-command an AC that already obeyed
+  // (an audible extra beep per attempt), and counting these as "unverified"
+  // would report every command on this board as a failure.
+  if (!irReceiverPresent) {
+    irTx.send(want, kIrRepeatsFirst);
+    txAttemptsTotal++;
+    lastTxDurationUs = irTx.lastDurationUs();
+    lastTxOverrunUs  = irTx.lastOverrunUs();
+    lastTxEndMs      = millis();
+    lastTxAttempts   = 1;
+    lastTxVerified   = false;
+    Serial.printf("[irtx] sent %u frames, %luus (%+ldus vs expected) -> UNVERIFIED "
+                  "(no IR receiver on this board)\n",
+                  (unsigned)(kIrRepeatsFirst + 1),
+                  (unsigned long)lastTxDurationUs, (long)lastTxOverrunUs);
+    return false;
+  }
+
   for (attempt = 1; attempt <= kIrMaxAttempts; attempt++) {
     const uint16_t repeats = (attempt == 1) ? kIrRepeatsFirst : kIrRepeatsRetry;
 
@@ -418,6 +502,22 @@ bool transmitVerified(const uint8_t* want) {
     txUnverifiedTotal++;
     Serial.printf("[irtx] WARNING: command never verified after %u attempts\n",
                   kIrMaxAttempts);
+  }
+
+  // Silence that never breaks is the signature of a receiver that isn't there.
+  // Only ever concluded when NOTHING has been captured since boot — one decoded
+  // frame, from our own emission or from the AC's remote, proves the hardware
+  // exists and makes a silent run a fault worth retrying instead.
+  if (verified || irEverCaptured) {
+    irSilentBursts = 0;
+  } else if (++irSilentBursts >= kIrSilentBurstsGiveUp
+             && kIrReceiverMode == kIrReceiverAuto) {
+    irReceiverPresent = false;
+    Serial.printf("[irtx] %u commands heard nothing back and nothing has been captured "
+                  "since boot: treating this board as having no IR receiver. "
+                  "Verification off, sends are single-burst from here. A decoded "
+                  "frame at any point turns it back on.\n",
+                  irSilentBursts);
   }
 
   lastTxAttempts = verified ? attempt : kIrMaxAttempts;
@@ -595,6 +695,10 @@ void handleHealth() {
   tx["lastAttempts"]   = lastTxAttempts;
   tx["lastDurationUs"] = lastTxDurationUs;
   tx["lastOverrunUs"]  = lastTxOverrunUs;
+  // Whether verification is even possible here. Without it `unverified` stays 0
+  // by design rather than counting every command, so a consumer must read this
+  // before concluding anything from the counters above.
+  tx["verifyCapable"]  = irReceiverPresent;
 
   String body;
   serializeJson(doc, body);
@@ -654,6 +758,9 @@ void handleRoot() {
   html += "<p><b>Firmware:</b> " FIRMWARE_VERSION "</p>";
   html += "<p><b>Config #:</b> " + String(configId) +
           " (" + (hasAppliedConfig ? "applied this boot" : "inert since boot") + ")</p>";
+  html += "<p><b>IR receiver:</b> " +
+          String(irReceiverPresent ? "present — transmits are verified"
+                                   : "none — transmits are unverified") + "</p>";
   html += "<p>This unit is controlled by the desktop bridge over an "
           "authenticated JSON API. See <code>GET /health</code>.</p>";
   html += "</body></html>";
@@ -1007,9 +1114,26 @@ void setup() {
   server.begin();
   Serial.println("HTTP server started.");
 
-  // Start listening for the AC's original remote.
-  irrecv.enableIRIn();
-  Serial.printf("IR receiver listening on GPIO %d\n", kIrRecvPin);
+  // Is there a receiver to listen with? Probe before enableIRIn() takes the pin.
+  irReceiverPresent = (kIrReceiverMode == kIrReceiverAuto)
+                        ? probeIrReceiver()
+                        : (kIrReceiverMode == kIrReceiverPresent);
+  if (irReceiverPresent) {
+    // Start listening for the AC's original remote.
+    irrecv.enableIRIn();
+    Serial.printf("IR receiver listening on GPIO %d%s\n", kIrRecvPin,
+                  kIrReceiverMode == kIrReceiverAuto ? " (detected)" : " (forced on)");
+  } else {
+    // Hold the unused input low rather than attaching an interrupt to a
+    // floating pin (the probe already left it pulled down; repeated here so a
+    // board forced to ABSENT, which skips the probe, is defined too). Transmit
+    // verification and remote-watching are both off; sends are a single burst,
+    // which is what the physical remote does anyway.
+    pinMode(kIrRecvPin, INPUT_PULLDOWN);
+    Serial.printf("No IR receiver on GPIO %d%s — transmit verification and "
+                  "remote-watching are disabled.\n", kIrRecvPin,
+                  kIrReceiverMode == kIrReceiverAuto ? " (probed)" : " (forced off)");
+  }
 
   probeBridge();          // one-shot connectivity diagnostic on boot
   registerWithBridge();
@@ -1022,6 +1146,16 @@ void loop() {
   // Capture commands from the AC's own remote so the bridge/UI learn the real
   // machine state. Only Mitsubishi AC frames are meaningful; ignore stray IR.
   if (irrecv.decode(&irResults)) {
+    // Anything decoding here proves a receiver is wired up, whatever the boot
+    // probe concluded — a stray frame from an unrelated remote counts. Re-arm
+    // verification if a silent run had switched it off, so a receiver that was
+    // merely quiet for a while is never written off for good.
+    irEverCaptured = true;
+    if (!irReceiverPresent && kIrReceiverMode == kIrReceiverAuto) {
+      irReceiverPresent = true;
+      irSilentBursts = 0;
+      Serial.println("[irtx] receiver proved itself — transmit verification back on.");
+    }
     // A capture landing right after our own burst is an echo of that burst, not
     // a human at the remote. Verification normally consumes it; this guard covers
     // a later frame in the burst arriving after we stopped looking.
